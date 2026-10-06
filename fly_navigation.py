@@ -13,6 +13,10 @@ RADIUS = 9
 SENSOR_RANGE = 110
 ANGLES = (-0.85, 0.0, 0.85)
 OBSTACLES = ((260, 185, 55), (460, 380, 65), (650, 180, 50))
+# User-reported one-second trials, FlyWire v630 / Shiu model, 2026-10-06.
+# (food label, artificial stimulation Hz, measured MN9 spikes/s)
+FOOD_SETTINGS = (("No sugar", 0, 0), ("Lower sugar", 75, 57),
+                 ("Higher sugar", 150, 80))
 
 
 def clamp(value, low, high):
@@ -25,6 +29,15 @@ class World:
         self.x, self.y, self.heading = 100.0, 300.0, 0.0
         self.food = self.place_food()
         self.collected = self.collisions = self.steps = 0
+        self.food_setting = 2
+        self.contact_ticks = 0
+        self.contact_setting = None
+        self.last_contact = None
+
+    def select_food(self, setting):
+        if setting not in range(len(FOOD_SETTINGS)):
+            raise ValueError("Food setting must be 0, 1, or 2")
+        self.food_setting = setting
 
     def free(self, x, y, margin=RADIUS):
         return (margin <= x <= WIDTH - margin
@@ -54,6 +67,13 @@ class World:
 
     def step(self, dt=1 / 60):
         """Fixed simulation timestep; controller has direct access to food bearing."""
+        if self.contact_ticks:
+            self.steps += 1
+            self.contact_ticks -= 1
+            if not self.contact_ticks:
+                self.food = self.place_food()
+                self.contact_setting = None
+            return
         left, front, right = self.sensors()
         target = math.atan2(self.food[1] - self.y, self.food[0] - self.x)
         error = math.atan2(math.sin(target - self.heading),
@@ -75,7 +95,9 @@ class World:
         self.steps += 1
         if math.hypot(self.x - self.food[0], self.y - self.food[1]) < 20:
             self.collected += 1
-            self.food = self.place_food()
+            self.contact_setting = self.food_setting
+            self.last_contact = self.food_setting
+            self.contact_ticks = max(1, round(1 / dt))
 
 
 def run_gui(seed):
@@ -88,12 +110,30 @@ def run_gui(seed):
         root = tk.Tk()
     except tk.TclError as exc:
         raise SystemExit("A desktop display is required. Try --headless on a server.") from exc
-    root.title("HouseFly | navigation baseline")
+    root.title("FruitFly | recorded feeding response")
     world = World(seed)
     paused = False
     status = tk.StringVar()
     tk.Label(root, text="FRUIT-FLY NAVIGATION · Rule-based prototype, not a brain simulation",
              bg="#101827", fg="#e2e8f0", pady=12).pack(fill="x")
+    tk.Label(root, text="Recorded neural-response playback · Measured rates only · No live brain model",
+             bg="#101827", fg="#fbbf24", pady=6).pack(fill="x")
+    controls = tk.Frame(root, bg="#101827")
+    controls.pack(fill="x")
+    selection = tk.IntVar(value=world.food_setting)
+    for number, (label, stimulus, rate) in enumerate(FOOD_SETTINGS):
+        tk.Radiobutton(controls, text=f"{number+1}: {label} ({stimulus} Hz input)",
+                       variable=selection, value=number,
+                       command=lambda: world.select_food(selection.get()),
+                       bg="#101827", fg="#e2e8f0", selectcolor="#334155",
+                       activebackground="#334155", activeforeground="white").pack(side="left", padx=12)
+    feeding = tk.StringVar()
+    tk.Label(root, textvariable=feeding, bg="#101827", fg="#86efac", pady=8).pack(fill="x")
+    meter = tk.Canvas(root, width=WIDTH, height=22, bg="#1e293b", highlightthickness=0)
+    meter.pack()
+    tk.Label(root, text="MN9 meter: 0–80 spikes/s (observed range, not a biological maximum). "
+             "Food labels are not calibrated concentrations.",
+             bg="#101827", fg="#94a3b8", pady=5).pack(fill="x")
     canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg="#101827", highlightthickness=0)
     canvas.pack()
     tk.Label(root, textvariable=status, bg="#101827", fg="#cbd5e1", pady=10).pack(fill="x")
@@ -105,6 +145,14 @@ def run_gui(seed):
     def reset(event=None):
         nonlocal world
         world = World(seed)
+        world.select_food(selection.get())
+
+    def choose(number):
+        selection.set(number)
+        world.select_food(number)
+
+    for number in range(3):
+        root.bind(str(number + 1), lambda event, n=number: choose(n))
 
     root.bind("<space>", toggle)
     root.bind("r", reset)
@@ -119,7 +167,19 @@ def run_gui(seed):
                                fill="#334155", outline="#64748b", width=2)
         fx, fy = world.food
         canvas.create_oval(fx-8, fy-8, fx+8, fy+8, fill="#4ade80", outline="")
-        canvas.create_text(fx, fy-20, text="FOOD", fill="#86efac")
+        shown_setting = world.contact_setting if world.contact_ticks else world.food_setting
+        canvas.create_text(fx, fy-20, text=FOOD_SETTINGS[shown_setting][0].upper(), fill="#86efac")
+        meter.delete("all")
+        if world.contact_ticks:
+            label, stimulus, rate = FOOD_SETTINGS[world.contact_setting]
+            meter.create_rectangle(0, 0, WIDTH * rate / 80, 22, fill="#4ade80", outline="")
+            feeding.set(f"FOOD CONTACT · {label} · Recorded MN9: {rate} spikes/s "
+                        f"at {stimulus} Hz input · Next target uses selected setting")
+        else:
+            last = "None yet" if world.last_contact is None else (
+                f"{FOOD_SETTINGS[world.last_contact][0]} → "
+                f"{FOOD_SETTINGS[world.last_contact][2]} spikes/s")
+            feeding.set(f"Seeking food · MN9 playback inactive · Last contact: {last}")
         for offset, fraction in zip(ANGLES, world.sensors()):
             angle = world.heading + offset
             canvas.create_line(world.x, world.y,
@@ -131,7 +191,7 @@ def run_gui(seed):
             points.extend((world.x + length*math.cos(world.heading+offset),
                            world.y + length*math.sin(world.heading+offset)))
         canvas.create_polygon(*points, fill="#f8fafc", outline="#38bdf8")
-        status.set(f"Food: {world.collected}    Blocked steps: {world.collisions}    "
+        status.set(f"Food contacts: {world.collected}    Blocked steps: {world.collisions}    "
                    f"Simulated time: {world.steps / 60:.1f}s    "
                    f"SPACE: pause/resume   R: reset   {'PAUSED' if paused else ''}")
         root.after(16, frame)
